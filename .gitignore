@@ -1,0 +1,14 @@
+.env
+export/
+sync_state.json
+watcher_state.json
+sync.log*
+watcher.log*
+watcher_stdout.log
+watcher_stderr.log
+launchd_stdout.log
+launchd_stderr.log
+notes-exporter/
+.venv/
+__pycache__/
+.DS_Store
