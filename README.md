@@ -34,7 +34,7 @@ Apple Notes edit (~0s)
 ## Quick Start
 
 ```bash
-git clone https://github.com/your-username/apple-notes-fabric-sync.git
+git clone https://github.com/razrcallahan/apple-notes-fabric-sync.git
 cd apple-notes-fabric-sync
 ./setup.sh
 ```
