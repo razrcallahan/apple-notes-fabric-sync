@@ -9,15 +9,18 @@ A lightweight daemon watches the Apple Notes SQLite database for changes using m
 ```
 Apple Notes edit (~0s)
   → FSEvents detects DB change (~50ms)
-  → Debounce settles (3s)
-  → SQLite query finds changed notes (~100ms)
+  → Changes marked as pending
+  → You switch away from Notes.app
+  → 3-minute cooldown starts
+  → You don't go back? → SQLite query finds changed notes (~100ms)
   → Export changed notes as PDF (~25s)
   → Upload to Fabric via API (~5s)
 ```
 
 ### Features
 
-- **Near-real-time sync** — changes detected in seconds, not hours
+- **Smart sync timing** — waits until you leave Notes.app, then syncs after a 3-minute cooldown. No wasted Fabric AI credits from mid-edit syncs
+- **Near-real-time sync** — changes detected in seconds, synced minutes after you stop editing
 - **Incremental** — only exports and syncs notes that actually changed
 - **Handles typed and handwritten notes** — typed notes get markdown, handwritten notes get PDF
 - **Survives reboots** — runs as a launchd daemon with auto-restart
@@ -171,7 +174,10 @@ Then re-grant Full Disk Access to the new Python binary.
 
 - Uses [watchdog](https://github.com/gorakhargosh/watchdog) with the FSEvents backend to monitor `~/Library/Group Containers/group.com.apple.notes/`
 - Filters events to only `NoteStore.sqlite*` files (includes `-wal` and `-shm`)
-- Debounces rapid writes with a 3-second trailing edge and 30-second max cap
+- Tracks Notes.app focus state via `lsappinfo` (polled every 2s)
+- When changes are detected and Notes loses focus, starts a 3-minute cooldown timer
+- If Notes regains focus during cooldown, the timer cancels (no wasted syncs)
+- If changes arrive while Notes isn't frontmost (e.g., iCloud sync), cooldown starts immediately
 - Copies the SQLite database to `/tmp` to avoid locking conflicts with Notes.app
 - Queries `ZICCLOUDSYNCINGOBJECT` for notes with `ZMODIFICATIONDATE1` after the last check
 - Converts Core Data timestamps (epoch 2001-01-01) to Unix timestamps

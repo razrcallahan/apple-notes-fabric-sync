@@ -2,8 +2,9 @@
 """FSEvents-based watcher for Apple Notes database changes.
 
 Monitors the NoteStore.sqlite database for modifications and triggers
-the sync pipeline only when notes actually change. Replaces the old
-polling-every-30-minutes approach with near-real-time detection.
+the sync pipeline only when notes actually change. Uses app focus tracking
+to avoid syncing while the user is actively editing — sync only starts
+after the user leaves Notes.app and stays away for a cooldown period.
 
 Requires Full Disk Access for the Python binary (TCC-protected path).
 """
@@ -35,10 +36,15 @@ NOTES_DB_FILE = NOTES_DB_DIR / "NoteStore.sqlite"
 STATE_FILE = SCRIPT_DIR / "watcher_state.json"
 RUN_SYNC_SCRIPT = SCRIPT_DIR / "run_sync.sh"
 
-# Debounce: wait this many seconds after the last FSEvent before triggering
-DEBOUNCE_SECONDS = 3.0
-# Max time to wait if events keep firing (e.g., continuous iCloud sync)
-DEBOUNCE_MAX_SECONDS = 30.0
+NOTES_APP_NAME = "Notes"
+
+# After Notes.app loses focus, wait this long before syncing.
+# If the user returns to Notes within this window, the timer resets.
+FOCUS_COOLDOWN_SECONDS = 3 * 60  # 3 minutes
+
+# How often to poll which app is in the foreground
+FOCUS_POLL_INTERVAL = 2.0  # seconds
+
 # Fallback: run a full sync every N seconds regardless of events
 FALLBACK_POLL_SECONDS = 2 * 60 * 60  # 2 hours
 
@@ -110,6 +116,39 @@ def check_fda():
 
 
 # ---------------------------------------------------------------------------
+# Frontmost app detection
+# ---------------------------------------------------------------------------
+
+
+def get_frontmost_app() -> str:
+    """Return the display name of the frontmost application."""
+    try:
+        front = subprocess.run(
+            ["lsappinfo", "front"],
+            capture_output=True, text=True, timeout=5,
+        )
+        asn = front.stdout.strip()
+        if not asn:
+            return ""
+        info = subprocess.run(
+            ["lsappinfo", "info", "-only", "name", asn],
+            capture_output=True, text=True, timeout=5,
+        )
+        # Output looks like: "LSDisplayName"="Notes"
+        output = info.stdout.strip()
+        for prefix in ('"LSDisplayName"="', '"name"="'):
+            if prefix in output:
+                return output.split(prefix, 1)[1].rstrip('"')
+        return ""
+    except Exception:
+        return ""
+
+
+def is_notes_frontmost() -> bool:
+    return get_frontmost_app() == NOTES_APP_NAME
+
+
+# ---------------------------------------------------------------------------
 # SQLite change detection
 # ---------------------------------------------------------------------------
 
@@ -120,7 +159,6 @@ def get_changed_notes(since_timestamp: float) -> list[dict]:
     Copies the DB files to a temp location to avoid lock conflicts with Notes.app.
     Returns a list of dicts with 'title', 'identifier', and 'modified_ts' keys.
     """
-    # Copy DB files to temp
     TEMP_DB_DIR.mkdir(parents=True, exist_ok=True)
     try:
         for suffix in ("", "-wal", "-shm"):
@@ -134,7 +172,6 @@ def get_changed_notes(since_timestamp: float) -> list[dict]:
             log.warning("NoteStore.sqlite not found in temp copy")
             return []
 
-        # Convert Unix timestamp to Core Data timestamp
         core_data_since = since_timestamp - CORE_DATA_EPOCH_OFFSET
 
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -170,7 +207,6 @@ def get_changed_notes(since_timestamp: float) -> list[dict]:
         log.error("SQLite error querying NoteStore: %s", e)
         return []
     finally:
-        # Clean up temp copy
         shutil.rmtree(str(TEMP_DB_DIR), ignore_errors=True)
 
 
@@ -188,7 +224,7 @@ def run_sync_pipeline():
             cwd=str(SCRIPT_DIR),
             capture_output=True,
             text=True,
-            timeout=600,  # 10 minute timeout
+            timeout=600,
         )
         if result.returncode == 0:
             log.info("Sync pipeline completed successfully")
@@ -205,61 +241,27 @@ def run_sync_pipeline():
 
 
 # ---------------------------------------------------------------------------
-# FSEvents handler with debounce
+# FSEvents handler — just flags that changes happened
 # ---------------------------------------------------------------------------
 
 
 class NoteStoreHandler(FileSystemEventHandler):
-    """Watches for changes to NoteStore.sqlite* files with debouncing."""
+    """Watches for changes to NoteStore.sqlite* files.
 
-    def __init__(self, trigger_callback):
+    Instead of triggering sync directly, sets a flag so the focus tracker
+    can decide when to actually sync.
+    """
+
+    def __init__(self, on_change):
         super().__init__()
-        self._callback = trigger_callback
-        self._debounce_timer = None
-        self._first_event_time = None
-        self._lock = threading.Lock()
+        self._on_change = on_change
 
     def on_any_event(self, event):
-        # Only care about NoteStore.sqlite files
         src = event.src_path
         if not src or "NoteStore.sqlite" not in os.path.basename(src):
             return
-
         log.debug("FSEvent: %s %s", event.event_type, src)
-
-        with self._lock:
-            now = time.time()
-
-            # Track when the first event in this burst arrived
-            if self._first_event_time is None:
-                self._first_event_time = now
-
-            # If we've been getting events for longer than the max cap, fire now
-            if now - self._first_event_time >= DEBOUNCE_MAX_SECONDS:
-                log.info("Debounce max reached (%.0fs of continuous events), triggering",
-                         DEBOUNCE_MAX_SECONDS)
-                self._cancel_timer()
-                self._first_event_time = None
-                threading.Thread(target=self._callback, daemon=True).start()
-                return
-
-            # Reset the trailing-edge debounce timer
-            self._cancel_timer()
-            self._debounce_timer = threading.Timer(DEBOUNCE_SECONDS, self._fire)
-            self._debounce_timer.daemon = True
-            self._debounce_timer.start()
-
-    def _cancel_timer(self):
-        if self._debounce_timer is not None:
-            self._debounce_timer.cancel()
-            self._debounce_timer = None
-
-    def _fire(self):
-        with self._lock:
-            self._first_event_time = None
-            self._debounce_timer = None
-        log.info("Debounce timer fired, checking for changes")
-        self._callback()
+        self._on_change()
 
 
 # ---------------------------------------------------------------------------
@@ -275,75 +277,148 @@ class Watcher:
         self._sync_lock = threading.Lock()
         self._last_fallback_check = time.time()
 
+        # Focus tracking state
+        self._changes_pending = False
+        self._changes_lock = threading.Lock()
+        self._cooldown_timer = None
+        self._notes_was_frontmost = False
+
     def _get_last_check_time(self) -> float:
         return self._state.get("last_check_time", 0.0)
 
-    def _on_change_detected(self):
-        """Called when FSEvents + debounce fires. Check what changed and sync."""
+    # -- FSEvents callback --
+
+    def _on_db_change(self):
+        """Called by FSEvents handler when NoteStore.sqlite changes."""
+        with self._changes_lock:
+            if not self._changes_pending:
+                log.info("Database change detected, marking pending")
+            self._changes_pending = True
+
+            # If Notes is NOT frontmost, start the cooldown immediately.
+            # This handles iCloud background syncs or edits from other devices.
+            if not self._notes_was_frontmost:
+                self._start_cooldown()
+
+    # -- Focus tracking --
+
+    def _focus_poll_loop(self):
+        """Poll the frontmost app and manage the cooldown timer."""
+        while self._running:
+            time.sleep(FOCUS_POLL_INTERVAL)
+            if not self._running:
+                break
+
+            notes_is_front = is_notes_frontmost()
+
+            with self._changes_lock:
+                # Detect focus transitions
+                if self._notes_was_frontmost and not notes_is_front:
+                    # Notes just lost focus
+                    if self._changes_pending:
+                        log.info("Notes.app lost focus with pending changes, "
+                                 "starting %.0fs cooldown", FOCUS_COOLDOWN_SECONDS)
+                        self._start_cooldown()
+
+                elif not self._notes_was_frontmost and notes_is_front:
+                    # Notes just gained focus — cancel cooldown if running
+                    if self._cooldown_timer is not None:
+                        log.info("Notes.app regained focus, cancelling cooldown timer")
+                        self._cancel_cooldown()
+
+                self._notes_was_frontmost = notes_is_front
+
+    def _start_cooldown(self):
+        """Start (or restart) the cooldown timer. Must hold _changes_lock."""
+        self._cancel_cooldown()
+        self._cooldown_timer = threading.Timer(FOCUS_COOLDOWN_SECONDS, self._cooldown_fired)
+        self._cooldown_timer.daemon = True
+        self._cooldown_timer.start()
+
+    def _cancel_cooldown(self):
+        """Cancel the cooldown timer if running. Must hold _changes_lock."""
+        if self._cooldown_timer is not None:
+            self._cooldown_timer.cancel()
+            self._cooldown_timer = None
+
+    def _cooldown_fired(self):
+        """Called when cooldown expires — time to sync."""
+        with self._changes_lock:
+            self._cooldown_timer = None
+            if not self._changes_pending:
+                return
+            # If Notes regained focus while we were about to fire, abort
+            if self._notes_was_frontmost:
+                log.info("Cooldown fired but Notes.app is frontmost again, deferring")
+                return
+            self._changes_pending = False
+
+        log.info("Cooldown expired, checking for changes to sync")
+        self._check_and_sync()
+
+    # -- Sync logic --
+
+    def _check_and_sync(self):
+        """Query the DB for changes and trigger sync if needed."""
         if not self._sync_lock.acquire(blocking=False):
             log.info("Sync already in progress, skipping this trigger")
             return
         try:
-            self._check_and_sync()
+            last_check = self._get_last_check_time()
+            now = time.time()
+
+            log.info("Checking for note changes since %s",
+                     datetime.fromtimestamp(last_check).isoformat() if last_check else "beginning")
+
+            changed = get_changed_notes(last_check)
+
+            if changed:
+                log.info("Found %d changed note(s):", len(changed))
+                for note in changed[:10]:
+                    mod_dt = datetime.fromtimestamp(note["modified_ts"]).isoformat()
+                    log.info("  - %s (modified %s)", note["title"], mod_dt)
+                if len(changed) > 10:
+                    log.info("  ... and %d more", len(changed) - 10)
+
+                self._state["last_check_time"] = now
+                save_state(self._state)
+                run_sync_pipeline()
+            else:
+                log.info("No note changes detected")
+                self._state["last_check_time"] = now
+                save_state(self._state)
+
+            self._last_fallback_check = now
         finally:
             self._sync_lock.release()
 
-    def _check_and_sync(self):
-        """Query the DB for changes and trigger sync if needed."""
-        last_check = self._get_last_check_time()
-        now = time.time()
-
-        log.info("Checking for note changes since %s",
-                 datetime.fromtimestamp(last_check).isoformat() if last_check else "beginning")
-
-        changed = get_changed_notes(last_check)
-
-        if changed:
-            log.info("Found %d changed note(s):", len(changed))
-            for note in changed[:10]:  # Log first 10
-                mod_dt = datetime.fromtimestamp(note["modified_ts"]).isoformat()
-                log.info("  - %s (modified %s)", note["title"], mod_dt)
-            if len(changed) > 10:
-                log.info("  ... and %d more", len(changed) - 10)
-
-            # Update state before sync so we don't re-process on failure
-            self._state["last_check_time"] = now
-            save_state(self._state)
-
-            run_sync_pipeline()
-        else:
-            log.info("No note changes detected")
-            # Still update the check time
-            self._state["last_check_time"] = now
-            save_state(self._state)
-
-        self._last_fallback_check = now
+    # -- Fallback polling --
 
     def _fallback_poll_loop(self):
         """Background thread: trigger a full check every FALLBACK_POLL_SECONDS."""
         while self._running:
-            time.sleep(60)  # Check every minute if it's time
+            time.sleep(60)
             if not self._running:
                 break
             elapsed = time.time() - self._last_fallback_check
             if elapsed >= FALLBACK_POLL_SECONDS:
                 log.info("Fallback poll triggered (%.0f hours since last check)",
                          elapsed / 3600)
-                self._on_change_detected()
+                self._check_and_sync()
+
+    # -- Daemon lifecycle --
 
     def run(self):
         """Start the watcher daemon."""
         log.info("=" * 60)
         log.info("Apple Notes Watcher starting")
         log.info("Watching: %s", NOTES_DB_DIR)
-        log.info("Debounce: %.1fs (max %.1fs)", DEBOUNCE_SECONDS, DEBOUNCE_MAX_SECONDS)
+        log.info("Sync cooldown: %.0fs after Notes.app loses focus", FOCUS_COOLDOWN_SECONDS)
         log.info("Fallback poll: every %d hours", FALLBACK_POLL_SECONDS // 3600)
         log.info("=" * 60)
 
-        # FDA check
         check_fda()
 
-        # Set up signal handlers for graceful shutdown
         signal.signal(signal.SIGTERM, self._handle_signal)
         signal.signal(signal.SIGINT, self._handle_signal)
 
@@ -356,11 +431,20 @@ class Watcher:
             log.error("Cannot list Notes DB dir: %s", e)
 
         # Start FSEvents observer
-        handler = NoteStoreHandler(self._on_change_detected)
+        handler = NoteStoreHandler(self._on_db_change)
         self._observer = Observer()
         self._observer.schedule(handler, str(NOTES_DB_DIR), recursive=True)
         self._observer.start()
-        log.info("FSEvents observer started (recursive=True)")
+        log.info("FSEvents observer started")
+
+        # Initialize focus state
+        self._notes_was_frontmost = is_notes_frontmost()
+        log.info("Notes.app currently frontmost: %s", self._notes_was_frontmost)
+
+        # Start focus polling thread
+        focus_thread = threading.Thread(target=self._focus_poll_loop, daemon=True)
+        focus_thread.start()
+        log.info("Focus tracker started (polling every %.0fs)", FOCUS_POLL_INTERVAL)
 
         # Start fallback poll thread
         fallback_thread = threading.Thread(target=self._fallback_poll_loop, daemon=True)
@@ -368,9 +452,9 @@ class Watcher:
 
         # Run an initial check on startup
         log.info("Running initial change check...")
-        self._on_change_detected()
+        self._check_and_sync()
 
-        # Main loop — keep alive
+        # Main loop
         try:
             while self._running:
                 time.sleep(1)
@@ -386,6 +470,8 @@ class Watcher:
 
     def _shutdown(self):
         log.info("Shutting down watcher...")
+        with self._changes_lock:
+            self._cancel_cooldown()
         if self._observer:
             self._observer.stop()
             self._observer.join(timeout=5)
